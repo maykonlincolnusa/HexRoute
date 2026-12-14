@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment
+.env
+.env.local
+
+# Valhalla local tiles and map data
+infra/valhalla/custom_files/*
+!infra/valhalla/custom_files/.gitkeep
+
+# Medallion Data Warehouse & Model Artifacts
+data/warehouse/*
+!data/warehouse/.gitkeep
+models/*.pt
+models/*.txt
+models/*.pkl
+models/*.json
+!models/.gitkeep
+
+# OS
+.DS_Store

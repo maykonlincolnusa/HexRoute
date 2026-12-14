@@ -1,0 +1,80 @@
+services:
+  postgis:
+    image: postgis/postgis:16-3.4
+    container_name: hexroute-postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hexroute}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hexroute}
+      POSTGRES_DB: ${POSTGRES_DB:-hexroute}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgis_data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hexroute} -d ${POSTGRES_DB:-hexroute}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: hexroute-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  valhalla:
+    image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
+    container_name: hexroute-valhalla
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      tile_urls: ${VALHALLA_TILE_URLS:-https://download.geofabrik.de/europe/andorra-latest.osm.pbf}
+      use_tiles_ignore_pbf: "True"
+      build_elevation: "False"
+      build_admins: "False"
+      build_time_zones: "False"
+    volumes:
+      - ./infra/valhalla/custom_files:/custom_files
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8002/status || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/docker/api.Dockerfile
+    container_name: hexroute-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://hexroute:hexroute@postgis:5432/hexroute}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      VALHALLA_URL: ${VALHALLA_URL:-http://valhalla:8002}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-60}
+      MAX_EXCLUDE_POLYGONS: ${MAX_EXCLUDE_POLYGONS:-25}
+    depends_on:
+      postgis:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      valhalla:
+        condition: service_started
+
+volumes:
+  postgis_data:
+  redis_data:

@@ -1,0 +1,259 @@
+import argparse
+import json
+import logging
+import pickle
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import (
+    brier_score_loss,
+    mean_absolute_error,
+    roc_auc_score,
+    root_mean_squared_error,
+)
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from ml_risk.datasets import FeatureScaler, spatial_train_val_split
+from ml_risk.features import RISK_FEATURE_COLUMNS
+from ml_risk.nn_model import HexRiskNet, save_checkpoint
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_device(device: str) -> torch.device:
+    if device != "auto":
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    y_pred_clipped = np.clip(y_pred, 0.0, 1.0)
+    y_bin = (y_true >= 0.45).astype(int)
+    auc = float(roc_auc_score(y_bin, y_pred_clipped)) if len(np.unique(y_bin)) > 1 else 0.5
+    brier = float(brier_score_loss(y_bin, y_pred_clipped)) if len(np.unique(y_bin)) > 1 else 0.0
+    return {
+        "rmse": round(float(root_mean_squared_error(y_true, y_pred_clipped)), 4),
+        "mae": round(float(mean_absolute_error(y_true, y_pred_clipped)), 4),
+        "roc_auc": round(auc, 4),
+        "brier": round(brier, 4),
+    }
+
+
+def generate_synthetic_risk_dataset(n_cells: int = 120, seed: int = 42) -> pd.DataFrame:
+    """Generate leak-free location-agnostic synthetic H3 dataset for offline tests/warm-up."""
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, Any]] = []
+    for idx in range(n_cells):
+        block = f"8628308{idx % 6}fffffff"
+        cell = f"892830828{idx:04x}fff"
+        lighting = float(rng.uniform(0.0, 1.0))
+        dead_end = float(rng.uniform(0.0, 0.8))
+        width = float(rng.uniform(3.0, 12.0))
+        unpaved = float(rng.choice([0.0, 0.3, 1.0], p=[0.7, 0.2, 0.1]))
+        road_rank = float(rng.uniform(0.1, 1.0))
+        building_density = float(rng.uniform(0.0, 1.0))
+        for hour in (2, 10, 16, 22):
+            angle = 2.0 * np.pi * (hour / 24.0)
+            is_night = 1.0 if (hour >= 20 or hour <= 5) else 0.0
+            weather = float(rng.uniform(0.0, 0.5))
+            # Simulated noisy external incident observation correlated with risk factors
+            latent_risk = (
+                0.28 * (1.0 - lighting) * (0.4 + 0.6 * is_night)
+                + 0.24 * dead_end
+                + 0.18 * max(0.0, 1.0 - width / 12.0)
+                + 0.15 * unpaved
+                + 0.15 * weather
+            )
+            label = float(np.clip(latent_risk + rng.normal(0.0, 0.05), 0.0, 1.0))
+            rows.append(
+                {
+                    "h3_index": cell,
+                    "spatial_block_h3_res6": block,
+                    "region": f"region_{idx % 3}",
+                    "time_bucket": hour,
+                    "road_class_rank": road_rank,
+                    "lane_count": float(rng.choice([1.0, 2.0, 3.0])),
+                    "estimated_width_m": width,
+                    "has_lighting_ratio": lighting,
+                    "dead_end_density": dead_end,
+                    "intersection_degree": float(rng.uniform(1.0, 4.0)),
+                    "speed_limit_kmh": float(rng.choice([30.0, 40.0, 60.0, 80.0])),
+                    "sidewalk_ratio": float(rng.uniform(0.0, 1.0)),
+                    "building_density": building_density,
+                    "unpaved_ratio": unpaved,
+                    "oneway_ratio": float(rng.uniform(0.0, 1.0)),
+                    "terrain_slope_proxy": float(rng.uniform(0.0, 0.5)),
+                    "nbr_avg_lighting_ratio": lighting,
+                    "nbr_avg_dead_end_density": dead_end,
+                    "nbr_avg_road_class_rank": road_rank,
+                    "nbr_avg_unpaved_ratio": unpaved,
+                    "hour_sin": float(np.sin(angle)),
+                    "hour_cos": float(np.cos(angle)),
+                    "is_night": is_night,
+                    "weather_risk_factor": weather,
+                    "risk_label": round(label, 4),
+                    "high_risk_label": int(label >= 0.45),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def train_risk_models(
+    gold_df: pd.DataFrame,
+    output_dir: str | Path = "models",
+    *,
+    epochs: int = 25,
+    batch_size: int = 256,
+    learning_rate: float = 1e-3,
+    device: str = "auto",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Train Model A1 (LightGBM / HGB) and Model A2 (PyTorch HexRiskNet) and evaluate ensemble."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    train_df, val_df = spatial_train_val_split(gold_df)
+    feature_cols = list(RISK_FEATURE_COLUMNS)
+
+    x_train = train_df[feature_cols].fillna(0.0).to_numpy(dtype=np.float32)
+    y_train = train_df["risk_label"].to_numpy(dtype=np.float32)
+    x_val = val_df[feature_cols].fillna(0.0).to_numpy(dtype=np.float32)
+    y_val = val_df["risk_label"].to_numpy(dtype=np.float32)
+
+    scaler = FeatureScaler.fit(x_train, feature_cols)
+    scaler.save(out_dir / "feature_scaler.json")
+    x_train_scaled = scaler.transform(x_train)
+    x_val_scaled = scaler.transform(x_val)
+
+    # Model A1: LightGBM (falls back cleanly to HistGradientBoosting if libomp is missing on macOS)
+    tree_backend = "lightgbm"
+    try:
+        import lightgbm as lgb
+
+        gbm = lgb.LGBMRegressor(
+            n_estimators=250,
+            learning_rate=0.05,
+            num_leaves=31,
+            subsample_for_bin=50000,
+            colsample_bytree=0.85,
+            subsample=0.85,
+            random_state=seed,
+            verbose=-1,
+        )
+        gbm.fit(x_train, y_train)
+        gbm.booster_.save_model(str(out_dir / "model_a_lgbm.txt"))
+        tree_preds = np.clip(gbm.predict(x_val), 0.0, 1.0)
+    except (ImportError, OSError) as exc:
+        logger.warning("LightGBM unavailable (%s); using HistGradientBoosting fallback.", exc)
+        tree_backend = "hist_gradient_boosting"
+        hgb = HistGradientBoostingRegressor(
+            max_iter=200,
+            learning_rate=0.05,
+            max_leaf_nodes=31,
+            random_state=seed,
+        )
+        hgb.fit(x_train, y_train)
+        with (out_dir / "model_a_hgb.pkl").open("wb") as fp:
+            pickle.dump(hgb, fp)
+        tree_preds = np.clip(hgb.predict(x_val), 0.0, 1.0)
+
+    # Model A2: PyTorch HexRiskNet
+    resolved_device = _resolve_device(device)
+    nn_model = HexRiskNet(input_dim=len(feature_cols), hidden_dim=128, dropout=0.15).to(
+        resolved_device
+    )
+    optimizer = torch.optim.AdamW(nn_model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+    loss_fn = nn.SmoothL1Loss(beta=0.05)
+
+    train_ds = TensorDataset(torch.from_numpy(x_train_scaled), torch.from_numpy(y_train))
+    loader = DataLoader(train_ds, batch_size=min(batch_size, max(1, len(train_ds))), shuffle=True)
+
+    nn_model.train()
+    for _ in range(epochs):
+        for bx, by in loader:
+            bx = bx.to(resolved_device)
+            by = by.to(resolved_device)
+            optimizer.zero_grad()
+            pred = nn_model(bx)
+            loss = loss_fn(pred, by)
+            loss.backward()
+            optimizer.step()
+        scheduler.step()
+
+    nn_model.eval()
+    with torch.no_grad():
+        val_tensor = torch.from_numpy(x_val_scaled).to(resolved_device)
+        nn_preds = nn_model(val_tensor).cpu().numpy()
+
+    save_checkpoint(
+        nn_model.cpu(),
+        out_dir / "model_a_nn.pt",
+        extra={"feature_columns": feature_cols},
+    )
+
+    ensemble_preds = np.clip(0.55 * tree_preds + 0.45 * nn_preds, 0.0, 1.0)
+
+    cross_city_metrics: dict[str, dict[str, float]] = {}
+    if "region" in val_df.columns and val_df["region"].nunique() >= 2:
+        for reg_name in sorted(val_df["region"].unique()):
+            mask = (val_df["region"] == reg_name).to_numpy()
+            if mask.sum() >= 5:
+                cross_city_metrics[str(reg_name)] = _compute_metrics(
+                    y_val[mask], ensemble_preds[mask]
+                )
+
+    metrics = {
+        "tree_backend": tree_backend,
+        "device": str(resolved_device),
+        "train_rows": len(train_df),
+        "val_rows": len(val_df),
+        "tree_metrics": _compute_metrics(y_val, tree_preds),
+        "nn_metrics": _compute_metrics(y_val, nn_preds),
+        "ensemble_metrics": _compute_metrics(y_val, ensemble_preds),
+        "cross_city_val_metrics": cross_city_metrics,
+    }
+    (out_dir / "model_a_metrics.json").write_text(
+        json.dumps(metrics, indent=2), encoding="utf-8"
+    )
+    return metrics
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Model A (LightGBM + HexRiskNet)")
+    parser.add_argument(
+        "--gold-path", default=None, help="Path to gold_risk_training_features.parquet"
+    )
+    parser.add_argument("--output-dir", default="models")
+    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--device", default="auto")
+    args = parser.parse_args()
+
+    if args.gold_path and Path(args.gold_path).exists():
+        df = pd.read_parquet(args.gold_path)
+    else:
+        df = generate_synthetic_risk_dataset()
+
+    metrics = train_risk_models(
+        gold_df=df,
+        output_dir=args.output_dir,
+        epochs=args.epochs,
+        device=args.device,
+    )
+    print(json.dumps(metrics, indent=2))
+
+
+if __name__ == "__main__":
+    main()

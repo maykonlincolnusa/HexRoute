@@ -1,0 +1,59 @@
+[project]
+name = "hexroute"
+version = "0.1.0"
+description = "Location-agnostic global safe routing engine combining Valhalla, PostGIS/H3, and ML risk/wrong-way scoring"
+requires-python = ">=3.12"
+dependencies = [
+    "asyncpg>=0.29.0",
+    "fastapi>=0.115.0",
+    "geoalchemy2>=0.15.2",
+    "h3>=4.1.0",
+    "httpx>=0.27.2",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "redis>=5.1.0",
+    "shapely>=2.0.6",
+    "sqlalchemy[asyncio]>=2.0.35",
+    "uvicorn[standard]>=0.30.0",
+]
+
+[project.optional-dependencies]
+etl = [
+    "duckdb>=1.1.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "pyarrow>=18.0.0",
+]
+ml = [
+    "lightgbm>=4.5.0",
+    "scikit-learn>=1.5.0",
+    "torch>=2.5.0",
+]
+all = [
+    "duckdb>=1.1.0",
+    "lightgbm>=4.5.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "pyarrow>=18.0.0",
+    "scikit-learn>=1.5.0",
+    "torch>=2.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
