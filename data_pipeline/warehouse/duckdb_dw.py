@@ -173,7 +173,8 @@ class HexRouteWarehouse:
 
         if not risk_training_df.empty:
             risk_out = risk_training_df.copy()
-            risk_out["region"] = region
+            if "region" not in risk_out.columns:
+                risk_out["region"] = region
             risk_out["polygon_wkt"] = risk_out["h3_index"].map(_h3_to_wkt)
         else:
             risk_out = risk_training_df

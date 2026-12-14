@@ -11,7 +11,14 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import numpy as np
 import pandas as pd
 import tensorflow as tf
-from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)
 from tensorflow import keras
 
 from ml_wrong_way.tf_sequence_model import build_wrong_way_seq_net, save_keras_model
@@ -166,7 +173,25 @@ def train_wrong_way_model(
     val_probs = np.clip(model.predict(x_val, batch_size=256, verbose=0).reshape(-1), 0.0, 1.0)
     y_pred_bin = (val_probs >= 0.5).astype(int)
     y_val_bin = y_val.astype(int)
-    auc = float(roc_auc_score(y_val_bin, val_probs)) if len(np.unique(y_val_bin)) > 1 else 0.5
+    has_both_classes = len(np.unique(y_val_bin)) > 1
+    auc = float(roc_auc_score(y_val_bin, val_probs)) if has_both_classes else 0.5
+
+    cm = confusion_matrix(y_val_bin, y_pred_bin, labels=[0, 1])
+    tn, fp, fn, tp = (int(cm[0, 0]), int(cm[0, 1]), int(cm[1, 0]), int(cm[1, 1]))
+    if has_both_classes:
+        fpr_arr, tpr_arr, _ = roc_curve(y_val_bin, val_probs)
+        roc_data = {
+            "fpr": [round(float(v), 4) for v in fpr_arr],
+            "tpr": [round(float(v), 4) for v in tpr_arr],
+        }
+    else:
+        roc_data = {"fpr": [0.0, 1.0], "tpr": [0.0, 1.0]}
+
+    history_clean = {
+        k: [round(float(v), 5) for v in vals]
+        for k, vals in history.history.items()
+        if k in {"loss", "val_loss", "auc", "val_auc"}
+    }
 
     save_keras_model(model, out_dir / "model_b_keras.keras")
 
@@ -181,6 +206,9 @@ def train_wrong_way_model(
         "f1": round(float(f1_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
         "precision": round(float(precision_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
         "recall": round(float(recall_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
+        "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
+        "roc_curve": roc_data,
+        "history": history_clean,
         "tensorboard_log_dir": str(tb_run_dir),
     }
     _write_tensorboard_report(tb_run_dir, metrics)

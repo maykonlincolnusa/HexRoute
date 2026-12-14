@@ -41,6 +41,125 @@ def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]
     }
 
 
+def _fit_tree_regressor(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    seed: int,
+) -> tuple[str, Any]:
+    try:
+        import lightgbm as lgb
+
+        gbm = lgb.LGBMRegressor(
+            n_estimators=250,
+            learning_rate=0.05,
+            num_leaves=31,
+            subsample_for_bin=50000,
+            colsample_bytree=0.85,
+            subsample=0.85,
+            random_state=seed,
+            verbose=-1,
+        )
+        gbm.fit(x_train, y_train)
+        return "lightgbm", gbm
+    except (ImportError, OSError) as exc:
+        logger.warning("LightGBM unavailable (%s); using HistGradientBoosting fallback.", exc)
+        hgb = HistGradientBoostingRegressor(
+            max_iter=200,
+            learning_rate=0.05,
+            max_leaf_nodes=31,
+            random_state=seed,
+        )
+        hgb.fit(x_train, y_train)
+        return "hist_gradient_boosting", hgb
+
+
+def _extract_feature_importances(
+    tree_backend: str,
+    model: Any,
+    feature_cols: list[str],
+) -> dict[str, float]:
+    if tree_backend == "lightgbm":
+        raw = model.booster_.feature_importance(importance_type="gain").astype(float)
+    else:
+        return {}
+    total = float(raw.sum()) or 1.0
+    pairs = sorted(
+        (
+            (col, round(float(val) * 100.0 / total, 2))
+            for col, val in zip(feature_cols, raw, strict=True)
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    return dict(pairs)
+
+
+def _evaluate_leave_one_region_out(
+    gold_df: pd.DataFrame,
+    feature_cols: list[str],
+    *,
+    learning_rate: float,
+    batch_size: int,
+    seed: int,
+) -> dict[str, dict[str, Any]]:
+    if "region" not in gold_df.columns or gold_df["region"].nunique() < 2:
+        return {}
+
+    results: dict[str, dict[str, Any]] = {}
+    for unseen_region in sorted(gold_df["region"].unique()):
+        tr_df = gold_df[gold_df["region"] != unseen_region]
+        te_df = gold_df[gold_df["region"] == unseen_region]
+        if len(tr_df) < 20 or len(te_df) < 10:
+            continue
+
+        x_tr = tr_df[feature_cols].fillna(0.0).to_numpy(dtype=np.float32)
+        y_tr = tr_df["risk_label"].to_numpy(dtype=np.float32)
+        x_te = te_df[feature_cols].fillna(0.0).to_numpy(dtype=np.float32)
+        y_te = te_df["risk_label"].to_numpy(dtype=np.float32)
+
+        scaler = FeatureScaler.fit(x_tr, feature_cols)
+        x_tr_s = scaler.transform(x_tr)
+        x_te_s = scaler.transform(x_te)
+
+        _, tree_m = _fit_tree_regressor(x_tr, y_tr, seed=seed)
+        t_pred = np.clip(tree_m.predict(x_te), 0.0, 1.0)
+
+        k_model = build_hex_risk_net(input_dim=len(feature_cols), hidden_dim=128, dropout=0.15)
+        k_model.compile(
+            optimizer=keras.optimizers.AdamW(learning_rate=learning_rate, weight_decay=1e-4),
+            loss=keras.losses.Huber(delta=0.05),
+        )
+        k_model.fit(
+            x_tr_s,
+            y_tr,
+            epochs=18,
+            batch_size=min(batch_size, max(1, len(x_tr_s))),
+            verbose=0,
+        )
+        nn_pred = np.clip(k_model.predict(x_te_s, batch_size=512, verbose=0).reshape(-1), 0.0, 1.0)
+        ens_pred = np.clip(0.55 * t_pred + 0.45 * nn_pred, 0.0, 1.0)
+
+        t_m = _compute_metrics(y_te, t_pred)
+        n_m = _compute_metrics(y_te, nn_pred)
+        e_m = _compute_metrics(y_te, ens_pred)
+        label_src = (
+            str(te_df["label_source"].iloc[0])
+            if "label_source" in te_df.columns
+            else "unknown"
+        )
+        results[str(unseen_region)] = {
+            "val_rows": int(len(te_df)),
+            "label_source": label_src,
+            "tree_roc_auc": t_m["roc_auc"],
+            "nn_roc_auc": n_m["roc_auc"],
+            "ensemble_roc_auc": e_m["roc_auc"],
+            "nn_rmse": n_m["rmse"],
+            "ensemble_rmse": e_m["rmse"],
+            "ensemble_mae": e_m["mae"],
+        }
+    return results
+
+
 def _write_tensorboard_report(
     tb_run_dir: Path,
     metrics: dict[str, Any],
@@ -137,9 +256,10 @@ def train_risk_models(
     output_dir: str | Path = "models",
     *,
     tensorboard_dir: str | Path = "logs/tensorboard",
-    epochs: int = 35,
+    epochs: int = 40,
     batch_size: int = 256,
     learning_rate: float = 1e-3,
+    run_cross_city: bool = True,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Train Model A1 (LightGBM / HGB) and Model A2 (Keras HexRiskNet) with TensorBoard."""
@@ -165,37 +285,15 @@ def train_risk_models(
     x_train_scaled = scaler.transform(x_train)
     x_val_scaled = scaler.transform(x_val)
 
-    # Model A1: LightGBM (falls back cleanly to HistGradientBoosting if libomp is missing on macOS)
-    tree_backend = "lightgbm"
-    try:
-        import lightgbm as lgb
-
-        gbm = lgb.LGBMRegressor(
-            n_estimators=250,
-            learning_rate=0.05,
-            num_leaves=31,
-            subsample_for_bin=50000,
-            colsample_bytree=0.85,
-            subsample=0.85,
-            random_state=seed,
-            verbose=-1,
-        )
-        gbm.fit(x_train, y_train)
-        gbm.booster_.save_model(str(out_dir / "model_a_lgbm.txt"))
-        tree_preds = np.clip(gbm.predict(x_val), 0.0, 1.0)
-    except (ImportError, OSError) as exc:
-        logger.warning("LightGBM unavailable (%s); using HistGradientBoosting fallback.", exc)
-        tree_backend = "hist_gradient_boosting"
-        hgb = HistGradientBoostingRegressor(
-            max_iter=200,
-            learning_rate=0.05,
-            max_leaf_nodes=31,
-            random_state=seed,
-        )
-        hgb.fit(x_train, y_train)
+    # Model A1: Native LightGBM (with HistGradientBoosting fallback)
+    tree_backend, tree_model = _fit_tree_regressor(x_train, y_train, seed=seed)
+    if tree_backend == "lightgbm":
+        tree_model.booster_.save_model(str(out_dir / "model_a_lgbm.txt"))
+    else:
         with (out_dir / "model_a_hgb.pkl").open("wb") as fp:
-            pickle.dump(hgb, fp)
-        tree_preds = np.clip(hgb.predict(x_val), 0.0, 1.0)
+            pickle.dump(tree_model, fp)
+    tree_preds = np.clip(tree_model.predict(x_val), 0.0, 1.0)
+    feat_importances = _extract_feature_importances(tree_backend, tree_model, feature_cols)
 
     # Model A2: TensorFlow / Keras HexRiskNet with TensorBoard callbacks
     gpus = tf.config.list_physical_devices("GPU")
@@ -249,14 +347,23 @@ def train_risk_models(
 
     ensemble_preds = np.clip(0.55 * tree_preds + 0.45 * nn_preds, 0.0, 1.0)
 
-    cross_city_metrics: dict[str, dict[str, float]] = {}
-    if "region" in val_df.columns and val_df["region"].nunique() >= 2:
-        for reg_name in sorted(val_df["region"].unique()):
-            mask = (val_df["region"] == reg_name).to_numpy()
-            if mask.sum() >= 5:
-                cross_city_metrics[str(reg_name)] = _compute_metrics(
-                    y_val[mask], ensemble_preds[mask]
-                )
+    cross_city_metrics = (
+        _evaluate_leave_one_region_out(
+            gold_df,
+            feature_cols,
+            learning_rate=learning_rate,
+            batch_size=batch_size,
+            seed=seed,
+        )
+        if run_cross_city
+        else {}
+    )
+
+    history_clean = {
+        k: [round(float(v), 5) for v in vals]
+        for k, vals in history.history.items()
+        if k in {"loss", "val_loss", "rmse", "val_rmse", "mae", "val_mae"}
+    }
 
     metrics = {
         "framework": f"tensorflow-{tf.__version__}/keras-{keras.__version__}",
@@ -269,6 +376,8 @@ def train_risk_models(
         "nn_metrics": _compute_metrics(y_val, nn_preds),
         "ensemble_metrics": _compute_metrics(y_val, ensemble_preds),
         "cross_city_val_metrics": cross_city_metrics,
+        "feature_importances_pct": feat_importances,
+        "history": history_clean,
         "tensorboard_log_dir": str(tb_run_dir),
     }
     _write_tensorboard_report(tb_run_dir, metrics)
@@ -285,7 +394,7 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", default="models")
     parser.add_argument("--tensorboard-dir", default="logs/tensorboard")
-    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--epochs", type=int, default=40)
     args = parser.parse_args()
 
     if args.gold_path and Path(args.gold_path).exists():

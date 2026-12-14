@@ -20,6 +20,7 @@ def test_model_a_keras_training_tensorboard_and_ensemble(tmp_path):
         tensorboard_dir=tb_dir,
         epochs=4,
         batch_size=64,
+        run_cross_city=False,
     )
     assert (tmp_path / "model_a_keras.keras").exists()
     assert (tmp_path / "feature_scaler.json").exists()
