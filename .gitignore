@@ -19,10 +19,12 @@ infra/valhalla/custom_files/*
 data/warehouse/*
 !data/warehouse/.gitkeep
 models/*.pt
+models/*.keras
 models/*.txt
 models/*.pkl
 models/*.json
 !models/.gitkeep
+logs/
 
 # OS
 .DS_Store

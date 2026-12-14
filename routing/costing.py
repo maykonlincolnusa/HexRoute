@@ -95,7 +95,7 @@ def compute_composite_cost(
     alpha: float,
     beta: float,
 ) -> float:
-    """Compute C(e, t) = Tempo + alpha * Risco * Tempo + beta * ErroVia * 300."""
+    """Compute C(e, t) = Time + alpha * Risk * Time + beta * RoadError * 300."""
     return round(
         travel_time_s + alpha * avg_risk * travel_time_s + beta * wrong_way_error * 300.0,
         2,

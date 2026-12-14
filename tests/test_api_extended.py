@@ -32,7 +32,7 @@ class FakeAsyncSession:
 
 
 async def test_telemetry_and_hard_blocks_and_model_status(tmp_path):
-    (tmp_path / "model_a_nn.pt").write_bytes(b"stub")
+    (tmp_path / "model_a_keras.keras").write_bytes(b"stub")
     (tmp_path / "model_a_metrics.json").write_text('{"ensemble_metrics": {"rmse": 0.12}}')
 
     fake_session = FakeAsyncSession()
@@ -89,7 +89,7 @@ async def test_telemetry_and_hard_blocks_and_model_status(tmp_path):
         models_resp = await client.get("/v1/models/status")
         assert models_resp.status_code == 200
         mdata = models_resp.json()
-        assert mdata["artifacts"]["model_a_nn"] is True
+        assert mdata["artifacts"]["model_a_keras"] is True
         assert mdata["metrics"]["model_a"]["ensemble_metrics"]["rmse"] == 0.12
 
 

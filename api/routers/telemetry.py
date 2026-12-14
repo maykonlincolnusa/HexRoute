@@ -171,9 +171,10 @@ async def get_models_status(
     artifacts = {
         "model_a_lgbm": (models_path / "model_a_lgbm.txt").exists(),
         "model_a_hgb_fallback": (models_path / "model_a_hgb.pkl").exists(),
-        "model_a_nn": (models_path / "model_a_nn.pt").exists(),
+        "model_a_keras": (models_path / "model_a_keras.keras").exists(),
         "feature_scaler": (models_path / "feature_scaler.json").exists(),
-        "model_b_seq": (models_path / "model_b_seq.pt").exists(),
+        "model_b_keras": (models_path / "model_b_keras.keras").exists(),
+        "tensorboard_logs_present": Path("logs/tensorboard").exists(),
     }
     metrics: dict[str, Any] = {}
     for key, filename in (

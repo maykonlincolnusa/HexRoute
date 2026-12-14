@@ -1,11 +1,14 @@
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 import numpy as np
-import torch
 
-from ml_wrong_way.nn_sequence_model import WrongWaySeqNet, load_checkpoint
+from ml_wrong_way.tf_sequence_model import load_keras_model
 from ml_wrong_way.topology_auditor import TopologyFinding
 
 
@@ -107,11 +110,11 @@ class WrongWayDetectionPipeline:
     def __init__(self, model_path: Path | str | None = None, seq_len: int = 16) -> None:
         self._model_path = Path(model_path) if model_path is not None else None
         self._seq_len = seq_len
-        self._nn_model: WrongWaySeqNet | None = None
+        self._keras_model: Any = None
 
     def load(self) -> None:
         if self._model_path is not None and self._model_path.exists():
-            self._nn_model = load_checkpoint(self._model_path, device="cpu")
+            self._keras_model = load_keras_model(self._model_path)
 
     def assess_way(
         self,
@@ -141,7 +144,7 @@ class WrongWayDetectionPipeline:
         topo_boost = max((f.severity for f in (topology_findings or [])), default=0.0) * 0.25
         nn_prob = stat.confidence
 
-        if self._nn_model is not None and observed_headings:
+        if self._keras_model is not None and observed_headings:
             expected_bearing = (
                 (edge_bearing_deg + 180.0) % 360.0
                 if normalized_tag == "-1"
@@ -165,7 +168,7 @@ class WrongWayDetectionPipeline:
                     is_dead_end,
                     1.0 if has_osmose_oneway_issue else 0.0,
                 ]
-            nn_prob = float(self._nn_model.predict_proba(torch.from_numpy(seq)).item())
+            nn_prob = float(self._keras_model.predict(seq, verbose=0).reshape(-1)[0])
 
         fused_conf = round(min(1.0, 0.45 * stat.confidence + 0.40 * nn_prob + topo_boost), 4)
         if fused_conf >= 0.72 and (stat.sample_count >= min_samples or topo_boost > 0.15):

@@ -1,26 +1,30 @@
 import h3
 import numpy as np
 
+from ml_risk.datasets import FeatureScaler
 from ml_risk.features import RISK_FEATURE_COLUMNS, StructuralFeatures
 from ml_risk.scorer import RiskScorer
+from ml_risk.tf_model import load_keras_model, predict_with_uncertainty
 from ml_risk.train import generate_synthetic_risk_dataset, train_risk_models
 from ml_wrong_way.detector import WrongWayDetectionPipeline
 from ml_wrong_way.topology_auditor import TopologyAuditor
 from ml_wrong_way.train import train_wrong_way_model
 
 
-def test_model_a_training_and_ensemble_inference(tmp_path):
+def test_model_a_keras_training_tensorboard_and_ensemble(tmp_path):
     df = generate_synthetic_risk_dataset(n_cells=60, seed=7)
+    tb_dir = tmp_path / "tb_logs"
     metrics = train_risk_models(
         gold_df=df,
         output_dir=tmp_path,
+        tensorboard_dir=tb_dir,
         epochs=4,
         batch_size=64,
-        device="cpu",
     )
-    assert (tmp_path / "model_a_nn.pt").exists()
+    assert (tmp_path / "model_a_keras.keras").exists()
     assert (tmp_path / "feature_scaler.json").exists()
     assert metrics["ensemble_metrics"]["rmse"] < 0.35
+    assert list(tb_dir.rglob("events.out.tfevents.*"))
 
     scorer = RiskScorer(model_path=tmp_path)
     scorer.load()
@@ -30,6 +34,13 @@ def test_model_a_training_and_ensemble_inference(tmp_path):
     preds = scorer.predict_feature_matrix(x)
     assert len(preds) == 5
     assert all(0.0 <= float(p) <= 1.0 for p in preds)
+
+    # MC Dropout uncertainty check
+    scaler = FeatureScaler.load(tmp_path / "feature_scaler.json")
+    keras_model = load_keras_model(tmp_path / "model_a_keras.keras")
+    mean_risk, std_unc = predict_with_uncertainty(keras_model, scaler.transform(x), mc_samples=6)
+    assert len(mean_risk) == 5
+    assert all(float(s) >= 0.0 for s in std_unc)
 
     # Backwards-compatible StructuralFeatures call
     sf = StructuralFeatures(
@@ -49,7 +60,7 @@ def test_model_a_training_and_ensemble_inference(tmp_path):
     assert 0.0 <= res[sf.h3_index] <= 1.0
 
 
-def test_topology_auditor_and_model_b_training_fusion(tmp_path):
+def test_topology_auditor_and_model_b_keras_fusion(tmp_path):
     cell = h3.latlng_to_cell(-23.5505, -46.6333, 9)
     ways = [
         {
@@ -76,16 +87,18 @@ def test_topology_auditor_and_model_b_training_fusion(tmp_path):
     assert "oneway_dead_end_trap" in issue_types
     assert "invalid_car_access_tag" in issue_types
 
+    tb_dir = tmp_path / "tb_logs"
     metrics_b = train_wrong_way_model(
         gold_seq_df=None,
         output_dir=tmp_path,
-        epochs=5,
-        device="cpu",
+        tensorboard_dir=tb_dir,
+        epochs=6,
     )
-    assert (tmp_path / "model_b_seq.pt").exists()
+    assert (tmp_path / "model_b_keras.keras").exists()
     assert metrics_b["roc_auc"] >= 0.85
+    assert list(tb_dir.rglob("events.out.tfevents.*"))
 
-    pipeline = WrongWayDetectionPipeline(model_path=tmp_path / "model_b_seq.pt")
+    pipeline = WrongWayDetectionPipeline(model_path=tmp_path / "model_b_keras.keras")
     pipeline.load()
     assessment = pipeline.assess_way(
         osm_way_id=111,

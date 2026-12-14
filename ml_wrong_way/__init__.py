@@ -5,7 +5,7 @@ from ml_wrong_way.detector import (
     evaluate_way_direction,
 )
 from ml_wrong_way.map_matcher import GPSPoint, MatchedEdge, TrajectoryMapMatcher
-from ml_wrong_way.nn_sequence_model import WrongWaySeqNet
+from ml_wrong_way.tf_sequence_model import build_wrong_way_seq_net, load_keras_model
 from ml_wrong_way.topology_auditor import TopologyAuditor, TopologyFinding
 
 __all__ = [
@@ -16,7 +16,8 @@ __all__ = [
     "TrajectoryMapMatcher",
     "WrongWayAssessment",
     "WrongWayDetectionPipeline",
-    "WrongWaySeqNet",
     "angular_diff_deg",
+    "build_wrong_way_seq_net",
     "evaluate_way_direction",
+    "load_keras_model",
 ]

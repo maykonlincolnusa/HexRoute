@@ -27,7 +27,8 @@ etl = [
 ml = [
     "lightgbm>=4.5.0",
     "scikit-learn>=1.5.0",
-    "torch>=2.5.0",
+    "tensorboard>=2.16.0",
+    "tensorflow>=2.16.0",
 ]
 all = [
     "duckdb>=1.1.0",
@@ -36,7 +37,8 @@ all = [
     "pandas>=2.2.0",
     "pyarrow>=18.0.0",
     "scikit-learn>=1.5.0",
-    "torch>=2.5.0",
+    "tensorboard>=2.16.0",
+    "tensorflow>=2.16.0",
 ]
 
 [dependency-groups]

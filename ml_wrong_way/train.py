@@ -1,27 +1,20 @@
 import argparse
 import json
 import math
+import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
 import numpy as np
 import pandas as pd
-import torch
+import tensorflow as tf
 from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
-from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from tensorflow import keras
 
-from ml_wrong_way.nn_sequence_model import WrongWaySeqNet, save_checkpoint
-
-
-def _resolve_device(device: str) -> torch.device:
-    if device != "auto":
-        return torch.device(device)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+from ml_wrong_way.tf_sequence_model import build_wrong_way_seq_net, save_keras_model
 
 
 def generate_synthetic_wrong_way_sequences(
@@ -39,8 +32,6 @@ def generate_synthetic_wrong_way_sequences(
         y[i] = 1.0 if is_wrong_way_error else 0.0
         n_active = int(rng.integers(max(6, seq_len // 2), seq_len + 1))
 
-        # Positive class: majority of vehicles travel ~180 deg opposite to OSM oneway tag
-        # Negative class: mostly aligned (~0 deg) with occasional 1-2 noisy outliers
         dead_end_flag = float(rng.random() < (0.45 if is_wrong_way_error else 0.08))
         osmose_flag = float(rng.random() < (0.55 if is_wrong_way_error else 0.05))
 
@@ -67,23 +58,48 @@ def generate_synthetic_wrong_way_sequences(
     return x, y
 
 
+def _write_tensorboard_report(tb_run_dir: Path, metrics: dict[str, Any]) -> None:
+    report_dir = tb_run_dir / "report"
+    writer = tf.summary.create_file_writer(str(report_dir))
+    md_table = (
+        "### HexRoute Model B — Wrong-Way Sequence Detector Report\n\n"
+        f"- **Framework:** `{metrics['framework']}` | **Device:** `{metrics['device']}`\n"
+        f"- **Sequences:** real=`{metrics['real_sequences']}`, "
+        f"total=`{metrics['total_sequences']}`, val=`{metrics['val_rows']}`\n\n"
+        "| ROC-AUC | F1-Score | Precision | Recall |\n"
+        "| :---: | :---: | :---: | :---: |\n"
+        f"| {metrics['roc_auc']} | {metrics['f1']} "
+        f"| {metrics['precision']} | {metrics['recall']} |\n"
+    )
+    with writer.as_default():
+        tf.summary.scalar("eval/roc_auc", metrics["roc_auc"], step=0)
+        tf.summary.scalar("eval/f1", metrics["f1"], step=0)
+        tf.summary.scalar("eval/precision", metrics["precision"], step=0)
+        tf.summary.scalar("eval/recall", metrics["recall"], step=0)
+        tf.summary.text("model_b_benchmark_report", md_table, step=0)
+    writer.flush()
+
+
 def train_wrong_way_model(
     gold_seq_df: pd.DataFrame | None = None,
     output_dir: str | Path = "models",
     *,
+    tensorboard_dir: str | Path = "logs/tensorboard",
     seq_len: int = 16,
-    epochs: int = 20,
+    epochs: int = 25,
     batch_size: int = 64,
     learning_rate: float = 2e-3,
-    device: str = "auto",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train PyTorch WrongWaySeqNet (1D-CNN + BiGRU) on Gold sequences + synthetic augmentation."""
-    torch.manual_seed(seed)
+    """Train Keras WrongWaySeqNet (1D-CNN + BiGRU) with TensorBoard logging."""
+    keras.utils.set_random_seed(seed)
     np.random.seed(seed)
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    tb_run_dir = Path(tensorboard_dir) / f"model_b_{run_stamp}"
+    tb_run_dir.mkdir(parents=True, exist_ok=True)
 
     x_syn, y_syn = generate_synthetic_wrong_way_sequences(
         n_samples=600, seq_len=seq_len, seed=seed
@@ -110,37 +126,54 @@ def train_wrong_way_model(
     x_train, x_val = x_all[:split], x_all[split:]
     y_train, y_val = y_all[:split], y_all[split:]
 
-    resolved_device = _resolve_device(device)
-    model = WrongWaySeqNet(in_features=6, seq_len=seq_len).to(resolved_device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    loss_fn = nn.BCEWithLogitsLoss()
+    gpus = tf.config.list_physical_devices("GPU")
+    device_desc = gpus[0].name if gpus else "CPU"
 
-    train_ds = TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train))
-    loader = DataLoader(train_ds, batch_size=min(batch_size, max(1, len(train_ds))), shuffle=True)
+    model = build_wrong_way_seq_net(seq_len=seq_len, in_features=6)
+    model.compile(
+        optimizer=keras.optimizers.AdamW(learning_rate=learning_rate, weight_decay=1e-4),
+        loss=keras.losses.BinaryCrossentropy(),
+        metrics=[
+            keras.metrics.AUC(name="auc"),
+            keras.metrics.Precision(name="precision"),
+            keras.metrics.Recall(name="recall"),
+        ],
+    )
 
-    model.train()
-    for _ in range(epochs):
-        for bx, by in loader:
-            bx = bx.to(resolved_device)
-            by = by.to(resolved_device)
-            optimizer.zero_grad()
-            logits = model(bx)
-            loss = loss_fn(logits, by)
-            loss.backward()
-            optimizer.step()
+    callbacks = [
+        keras.callbacks.TensorBoard(
+            log_dir=str(tb_run_dir),
+            histogram_freq=1,
+            write_graph=True,
+        ),
+        keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=6,
+            restore_best_weights=True,
+        ),
+    ]
 
-    model.eval()
-    with torch.no_grad():
-        val_probs = model.predict_proba(torch.from_numpy(x_val).to(resolved_device)).cpu().numpy()
+    history = model.fit(
+        x_train,
+        y_train,
+        validation_data=(x_val, y_val),
+        epochs=epochs,
+        batch_size=min(batch_size, max(1, len(x_train))),
+        callbacks=callbacks,
+        verbose=0,
+    )
 
+    val_probs = np.clip(model.predict(x_val, batch_size=256, verbose=0).reshape(-1), 0.0, 1.0)
     y_pred_bin = (val_probs >= 0.5).astype(int)
     y_val_bin = y_val.astype(int)
     auc = float(roc_auc_score(y_val_bin, val_probs)) if len(np.unique(y_val_bin)) > 1 else 0.5
 
-    save_checkpoint(model.cpu(), out_dir / "model_b_seq.pt")
+    save_keras_model(model, out_dir / "model_b_keras.keras")
 
     metrics = {
-        "device": str(resolved_device),
+        "framework": f"tensorflow-{tf.__version__}/keras-{keras.__version__}",
+        "device": device_desc,
+        "epochs_trained": len(history.history.get("loss", [])),
         "real_sequences": real_rows,
         "total_sequences": len(y_all),
         "val_rows": len(y_val),
@@ -148,7 +181,9 @@ def train_wrong_way_model(
         "f1": round(float(f1_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
         "precision": round(float(precision_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
         "recall": round(float(recall_score(y_val_bin, y_pred_bin, zero_division=0)), 4),
+        "tensorboard_log_dir": str(tb_run_dir),
     }
+    _write_tensorboard_report(tb_run_dir, metrics)
     (out_dir / "model_b_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
@@ -156,13 +191,13 @@ def train_wrong_way_model(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Model B (WrongWaySeqNet 1D-CNN + BiGRU)")
+    parser = argparse.ArgumentParser(description="Train Model B (Keras WrongWaySeqNet)")
     parser.add_argument(
         "--gold-path", default=None, help="Path to gold_wrong_way_sequences.parquet"
     )
     parser.add_argument("--output-dir", default="models")
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--tensorboard-dir", default="logs/tensorboard")
+    parser.add_argument("--epochs", type=int, default=25)
     args = parser.parse_args()
 
     df = (
@@ -173,8 +208,8 @@ def main() -> None:
     metrics = train_wrong_way_model(
         gold_seq_df=df,
         output_dir=args.output_dir,
+        tensorboard_dir=args.tensorboard_dir,
         epochs=args.epochs,
-        device=args.device,
     )
     print(json.dumps(metrics, indent=2))
 

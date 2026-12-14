@@ -1,13 +1,17 @@
 import argparse
 import json
 import logging
+import os
 import pickle
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
 import numpy as np
 import pandas as pd
-import torch
+import tensorflow as tf
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.metrics import (
     brier_score_loss,
@@ -15,24 +19,13 @@ from sklearn.metrics import (
     roc_auc_score,
     root_mean_squared_error,
 )
-from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
+from tensorflow import keras
 
 from ml_risk.datasets import FeatureScaler, spatial_train_val_split
 from ml_risk.features import RISK_FEATURE_COLUMNS
-from ml_risk.nn_model import HexRiskNet, save_checkpoint
+from ml_risk.tf_model import build_hex_risk_net, save_keras_model
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_device(device: str) -> torch.device:
-    if device != "auto":
-        return torch.device(device)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
@@ -46,6 +39,39 @@ def _compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]
         "roc_auc": round(auc, 4),
         "brier": round(brier, 4),
     }
+
+
+def _write_tensorboard_report(
+    tb_run_dir: Path,
+    metrics: dict[str, Any],
+) -> None:
+    report_dir = tb_run_dir / "report"
+    writer = tf.summary.create_file_writer(str(report_dir))
+    tree_m = metrics["tree_metrics"]
+    nn_m = metrics["nn_metrics"]
+    ens_m = metrics["ensemble_metrics"]
+
+    md_table = (
+        "### HexRoute Model A — Spatial Evaluation Report\n\n"
+        f"- **Tree Backend:** `{metrics['tree_backend']}` | **TF Devices:** `{metrics['device']}`\n"
+        f"- **Rows:** train=`{metrics['train_rows']}`, val=`{metrics['val_rows']}`\n\n"
+        "| Model | RMSE | MAE | ROC-AUC | Brier |\n"
+        "| :--- | :---: | :---: | :---: | :---: |\n"
+        f"| Tree ({metrics['tree_backend']}) | {tree_m['rmse']} | {tree_m['mae']} "
+        f"| {tree_m['roc_auc']} | {tree_m['brier']} |\n"
+        f"| Keras HexRiskNet | {nn_m['rmse']} | {nn_m['mae']} "
+        f"| {nn_m['roc_auc']} | {nn_m['brier']} |\n"
+        f"| Hybrid Ensemble | {ens_m['rmse']} | {ens_m['mae']} "
+        f"| {ens_m['roc_auc']} | {ens_m['brier']} |\n"
+    )
+    with writer.as_default():
+        for name, m in (("tree", tree_m), ("keras_nn", nn_m), ("ensemble", ens_m)):
+            tf.summary.scalar(f"comparison/{name}_rmse", m["rmse"], step=0)
+            tf.summary.scalar(f"comparison/{name}_mae", m["mae"], step=0)
+            tf.summary.scalar(f"comparison/{name}_roc_auc", m["roc_auc"], step=0)
+            tf.summary.scalar(f"comparison/{name}_brier", m["brier"], step=0)
+        tf.summary.text("model_a_benchmark_report", md_table, step=0)
+    writer.flush()
 
 
 def generate_synthetic_risk_dataset(n_cells: int = 120, seed: int = 42) -> pd.DataFrame:
@@ -65,7 +91,6 @@ def generate_synthetic_risk_dataset(n_cells: int = 120, seed: int = 42) -> pd.Da
             angle = 2.0 * np.pi * (hour / 24.0)
             is_night = 1.0 if (hour >= 20 or hour <= 5) else 0.0
             weather = float(rng.uniform(0.0, 0.5))
-            # Simulated noisy external incident observation correlated with risk factors
             latent_risk = (
                 0.28 * (1.0 - lighting) * (0.4 + 0.6 * is_night)
                 + 0.24 * dead_end
@@ -111,18 +136,21 @@ def train_risk_models(
     gold_df: pd.DataFrame,
     output_dir: str | Path = "models",
     *,
-    epochs: int = 25,
+    tensorboard_dir: str | Path = "logs/tensorboard",
+    epochs: int = 35,
     batch_size: int = 256,
     learning_rate: float = 1e-3,
-    device: str = "auto",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train Model A1 (LightGBM / HGB) and Model A2 (PyTorch HexRiskNet) and evaluate ensemble."""
-    torch.manual_seed(seed)
+    """Train Model A1 (LightGBM / HGB) and Model A2 (Keras HexRiskNet) with TensorBoard."""
+    keras.utils.set_random_seed(seed)
     np.random.seed(seed)
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    run_stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    tb_run_dir = Path(tensorboard_dir) / f"model_a_{run_stamp}"
+    tb_run_dir.mkdir(parents=True, exist_ok=True)
 
     train_df, val_df = spatial_train_val_split(gold_df)
     feature_cols = list(RISK_FEATURE_COLUMNS)
@@ -169,40 +197,55 @@ def train_risk_models(
             pickle.dump(hgb, fp)
         tree_preds = np.clip(hgb.predict(x_val), 0.0, 1.0)
 
-    # Model A2: PyTorch HexRiskNet
-    resolved_device = _resolve_device(device)
-    nn_model = HexRiskNet(input_dim=len(feature_cols), hidden_dim=128, dropout=0.15).to(
-        resolved_device
+    # Model A2: TensorFlow / Keras HexRiskNet with TensorBoard callbacks
+    gpus = tf.config.list_physical_devices("GPU")
+    device_desc = gpus[0].name if gpus else "CPU"
+
+    keras_model = build_hex_risk_net(input_dim=len(feature_cols), hidden_dim=128, dropout=0.15)
+    keras_model.compile(
+        optimizer=keras.optimizers.AdamW(learning_rate=learning_rate, weight_decay=1e-4),
+        loss=keras.losses.Huber(delta=0.05),
+        metrics=[
+            keras.metrics.RootMeanSquaredError(name="rmse"),
+            keras.metrics.MeanAbsoluteError(name="mae"),
+        ],
     )
-    optimizer = torch.optim.AdamW(nn_model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
-    loss_fn = nn.SmoothL1Loss(beta=0.05)
 
-    train_ds = TensorDataset(torch.from_numpy(x_train_scaled), torch.from_numpy(y_train))
-    loader = DataLoader(train_ds, batch_size=min(batch_size, max(1, len(train_ds))), shuffle=True)
+    callbacks = [
+        keras.callbacks.TensorBoard(
+            log_dir=str(tb_run_dir),
+            histogram_freq=1,
+            write_graph=True,
+        ),
+        keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=8,
+            restore_best_weights=True,
+        ),
+        keras.callbacks.ReduceLROnPlateau(
+            monitor="val_loss",
+            factor=0.5,
+            patience=4,
+            min_lr=1e-5,
+        ),
+    ]
 
-    nn_model.train()
-    for _ in range(epochs):
-        for bx, by in loader:
-            bx = bx.to(resolved_device)
-            by = by.to(resolved_device)
-            optimizer.zero_grad()
-            pred = nn_model(bx)
-            loss = loss_fn(pred, by)
-            loss.backward()
-            optimizer.step()
-        scheduler.step()
-
-    nn_model.eval()
-    with torch.no_grad():
-        val_tensor = torch.from_numpy(x_val_scaled).to(resolved_device)
-        nn_preds = nn_model(val_tensor).cpu().numpy()
-
-    save_checkpoint(
-        nn_model.cpu(),
-        out_dir / "model_a_nn.pt",
-        extra={"feature_columns": feature_cols},
+    history = keras_model.fit(
+        x_train_scaled,
+        y_train,
+        validation_data=(x_val_scaled, y_val),
+        epochs=epochs,
+        batch_size=min(batch_size, max(1, len(x_train_scaled))),
+        callbacks=callbacks,
+        verbose=0,
     )
+
+    nn_preds = np.clip(
+        keras_model.predict(x_val_scaled, batch_size=512, verbose=0).reshape(-1),
+        0.0,
+        1.0,
+    )
+    save_keras_model(keras_model, out_dir / "model_a_keras.keras")
 
     ensemble_preds = np.clip(0.55 * tree_preds + 0.45 * nn_preds, 0.0, 1.0)
 
@@ -216,15 +259,19 @@ def train_risk_models(
                 )
 
     metrics = {
+        "framework": f"tensorflow-{tf.__version__}/keras-{keras.__version__}",
         "tree_backend": tree_backend,
-        "device": str(resolved_device),
+        "device": device_desc,
+        "epochs_trained": len(history.history.get("loss", [])),
         "train_rows": len(train_df),
         "val_rows": len(val_df),
         "tree_metrics": _compute_metrics(y_val, tree_preds),
         "nn_metrics": _compute_metrics(y_val, nn_preds),
         "ensemble_metrics": _compute_metrics(y_val, ensemble_preds),
         "cross_city_val_metrics": cross_city_metrics,
+        "tensorboard_log_dir": str(tb_run_dir),
     }
+    _write_tensorboard_report(tb_run_dir, metrics)
     (out_dir / "model_a_metrics.json").write_text(
         json.dumps(metrics, indent=2), encoding="utf-8"
     )
@@ -232,13 +279,13 @@ def train_risk_models(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Model A (LightGBM + HexRiskNet)")
+    parser = argparse.ArgumentParser(description="Train Model A (LightGBM + Keras HexRiskNet)")
     parser.add_argument(
         "--gold-path", default=None, help="Path to gold_risk_training_features.parquet"
     )
     parser.add_argument("--output-dir", default="models")
-    parser.add_argument("--epochs", type=int, default=25)
-    parser.add_argument("--device", default="auto")
+    parser.add_argument("--tensorboard-dir", default="logs/tensorboard")
+    parser.add_argument("--epochs", type=int, default=35)
     args = parser.parse_args()
 
     if args.gold_path and Path(args.gold_path).exists():
@@ -249,8 +296,8 @@ def main() -> None:
     metrics = train_risk_models(
         gold_df=df,
         output_dir=args.output_dir,
+        tensorboard_dir=args.tensorboard_dir,
         epochs=args.epochs,
-        device=args.device,
     )
     print(json.dumps(metrics, indent=2))
 

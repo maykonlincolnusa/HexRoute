@@ -1,23 +1,25 @@
+import os
 import pickle
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+
 import numpy as np
-import torch
 
 from ml_risk.datasets import FeatureScaler
 from ml_risk.features import RISK_FEATURE_COLUMNS, StructuralFeatures
-from ml_risk.nn_model import HexRiskNet, load_checkpoint
+from ml_risk.tf_model import load_keras_model
 
 
 class RiskScorer:
-    """Global LightGBM + PyTorch HexRiskNet risk scorer with heuristic fallback."""
+    """Global LightGBM + TensorFlow/Keras HexRiskNet risk scorer with heuristic fallback."""
 
     def __init__(self, model_path: Path | str | None = None) -> None:
         self._model_dir = Path(model_path) if model_path is not None else None
         self._lgbm_model: Any = None
         self._hgb_model: Any = None
-        self._nn_model: HexRiskNet | None = None
+        self._keras_model: Any = None
         self._scaler: FeatureScaler | None = None
 
     @property
@@ -25,7 +27,7 @@ class RiskScorer:
         return (
             self._lgbm_model is not None
             or self._hgb_model is not None
-            or self._nn_model is not None
+            or self._keras_model is not None
         )
 
     def load(self) -> None:
@@ -50,9 +52,9 @@ class RiskScorer:
             with hgb_path.open("rb") as fp:
                 self._hgb_model = pickle.load(fp)
 
-        nn_path = self._model_dir / "model_a_nn.pt"
-        if nn_path.exists():
-            self._nn_model = load_checkpoint(nn_path, device="cpu")
+        keras_path = self._model_dir / "model_a_keras.keras"
+        if keras_path.exists():
+            self._keras_model = load_keras_model(keras_path)
 
     def predict_feature_matrix(self, x: np.ndarray) -> np.ndarray:
         """Predict risk scores in [0, 1] for a (N, len(RISK_FEATURE_COLUMNS)) matrix."""
@@ -65,14 +67,12 @@ class RiskScorer:
         elif self._hgb_model is not None:
             preds_list.append((0.55, np.clip(self._hgb_model.predict(x), 0.0, 1.0)))
 
-        if self._nn_model is not None and self._scaler is not None:
+        if self._keras_model is not None and self._scaler is not None:
             x_scaled = self._scaler.transform(x)
-            with torch.no_grad():
-                nn_pred = self._nn_model(torch.from_numpy(x_scaled)).numpy()
+            nn_pred = self._keras_model.predict(x_scaled, batch_size=512, verbose=0).reshape(-1)
             preds_list.append((0.45, np.clip(nn_pred, 0.0, 1.0)))
 
         if not preds_list:
-            # Heuristic fallback when no model artifacts exist yet
             idx_lit = RISK_FEATURE_COLUMNS.index("has_lighting_ratio")
             idx_dead = RISK_FEATURE_COLUMNS.index("dead_end_density")
             idx_width = RISK_FEATURE_COLUMNS.index("estimated_width_m")
@@ -102,7 +102,6 @@ class RiskScorer:
                 feat.h3_index: round(float(score), 4)
                 for feat, score in zip(features, preds, strict=True)
             }
-        # Heuristic baseline fallback until artifacts are trained
         scores: dict[str, float] = {}
         for feat in features:
             unlit = 1.0 - max(0.0, min(1.0, feat.has_lighting_ratio))
