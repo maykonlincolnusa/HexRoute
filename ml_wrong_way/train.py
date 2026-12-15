@@ -44,15 +44,23 @@ def generate_synthetic_wrong_way_sequences(
 
         for t in range(n_active):
             if is_wrong_way_error:
-                opposed = rng.random() < 0.85
-                diff_deg = float(rng.normal(175.0, 12.0) if opposed else rng.normal(10.0, 8.0))
+                # Mix systemic opposite flow (map error) and ride-hailing U-turn rejection probes
+                is_uturn_probe = (i % 4 == 3)
+                if is_uturn_probe and t < n_active // 2:
+                    # Approaches entrance (aligned) then slows & reverses 180 deg at sign
+                    diff_deg = float(rng.normal(12.0, 8.0))
+                    speed_norm = float(np.clip(rng.normal(0.18, 0.06), 0.05, 0.35))
+                else:
+                    opposed = rng.random() < 0.85
+                    diff_deg = float(rng.normal(175.0, 12.0) if opposed else rng.normal(10.0, 8.0))
+                    speed_norm = float(np.clip(rng.normal(0.45, 0.15), 0.08, 1.0))
             else:
                 outlier = rng.random() < 0.08
                 diff_deg = float(rng.normal(175.0, 12.0) if outlier else rng.normal(8.0, 10.0))
+                speed_norm = float(np.clip(rng.normal(0.45, 0.15), 0.08, 1.0))
 
             diff_deg = abs(diff_deg) % 180.0
             diff_rad = math.radians(diff_deg)
-            speed_norm = float(np.clip(rng.normal(0.45, 0.15), 0.08, 1.0))
             x[i, t] = [
                 math.cos(diff_rad),
                 math.sin(diff_rad),

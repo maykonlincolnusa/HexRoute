@@ -6,7 +6,7 @@ from redis.asyncio import Redis
 
 from api.config import get_settings
 from api.db.session import create_engine, create_session_factory
-from api.routers import health_router, route_router, telemetry_router
+from api.routers import guardrails_router, health_router, route_router, telemetry_router
 from routing.valhalla_client import ValhallaClient
 
 
@@ -32,14 +32,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     app = FastAPI(
-        title="HexRoute Safe Routing API",
-        version="0.1.0",
-        description="Global location-agnostic safe routing engine with PostGIS/H3 + Valhalla.",
+        title="HexRoute Safe Routing & Guardrails Component API",
+        version="0.2.0",
+        description=(
+            "Pluggable location-agnostic safe routing and map-integrity component "
+            "for mobility & navigation platforms."
+        ),
         lifespan=lifespan,
     )
     app.include_router(health_router)
     app.include_router(route_router)
     app.include_router(telemetry_router)
+    app.include_router(guardrails_router)
     return app
 
 

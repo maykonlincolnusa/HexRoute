@@ -12,6 +12,7 @@ COPY pyproject.toml ./
 RUN uv sync --no-dev --extra etl --no-install-project
 
 COPY api ./api
+COPY hexroute_sdk ./hexroute_sdk
 COPY routing ./routing
 COPY ml_risk ./ml_risk
 COPY ml_wrong_way ./ml_wrong_way
